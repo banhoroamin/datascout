@@ -519,14 +519,14 @@ def _render_analysis_report(report: CrossAnalysisReport, top: int, show_outliers
         return
 
     table = Table(title=f"Signaux détectés (top {min(top, len(report.signals))})", header_style="bold cyan")
-    table.add_column("Statut", width=8)
-    table.add_column("Gauche", style="cyan", overflow="fold")
-    table.add_column("Droite", style="cyan", overflow="fold")
-    table.add_column("n", justify="right", width=6)
-    table.add_column("Pearson r", justify="right", width=9)
-    table.add_column("Spearman ρ", justify="right", width=10)
-    table.add_column("Partielle r|Z", justify="right", width=13)
-    table.add_column("q (FDR)", justify="right", width=10)
+    table.add_column("Statut", width=7, no_wrap=True)
+    table.add_column("Gauche", style="cyan", min_width=16, overflow="fold")
+    table.add_column("Droite", style="cyan", min_width=16, overflow="fold")
+    table.add_column("n", justify="right", width=4, no_wrap=True)
+    table.add_column("r", justify="right", width=6, no_wrap=True)
+    table.add_column("ρ", justify="right", width=6, no_wrap=True)
+    table.add_column("r|Z", justify="right", width=6, no_wrap=True)
+    table.add_column("q (FDR)", justify="right", width=8, no_wrap=True)
 
     for s in report.signals[:top]:
         if s.spurious_size_warning:
@@ -677,14 +677,14 @@ def scan_cmd(
     all_signals.sort(key=lambda s: (1 if s.spurious_size_warning else 0, s.q_value, -abs(s.spearman_rho)))
 
     table = Table(title=f"Scan global Datascout — {len(all_signals)} signal(aux) FDR", header_style="bold green")
-    table.add_column("Statut", width=8)
-    table.add_column("Pivot", style="green", width=11)
-    table.add_column("Variable gauche", style="cyan", overflow="fold")
-    table.add_column("Variable droite", style="cyan", overflow="fold")
-    table.add_column("n", justify="right", width=6)
-    table.add_column("Spearman ρ", justify="right", width=10)
-    table.add_column("Partielle r|Z", justify="right", width=13)
-    table.add_column("q (FDR)", justify="right", width=10)
+    table.add_column("Statut", width=7, no_wrap=True)
+    table.add_column("Pivot", style="green", width=10, no_wrap=True)
+    table.add_column("Variable gauche", style="cyan", min_width=16, overflow="fold")
+    table.add_column("Variable droite", style="cyan", min_width=16, overflow="fold")
+    table.add_column("n", justify="right", width=4, no_wrap=True)
+    table.add_column("ρ", justify="right", width=6, no_wrap=True)
+    table.add_column("r|Z", justify="right", width=6, no_wrap=True)
+    table.add_column("q (FDR)", justify="right", width=8, no_wrap=True)
 
     for s in all_signals[:top]:
         status = "[yellow]TAILLE?[/yellow]" if s.spurious_size_warning else "[bold green]SIGNAL[/bold green]"
