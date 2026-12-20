@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -16,8 +18,9 @@ from datascout.ai.gemini import enrich_column_in_duckdb, synthesize_research_gap
 from datascout.ai.openalex import OpenAlexClient
 from datascout.analyze.engine import analyze_cross
 from datascout.analyze.models import CrossAnalysisReport
-from datascout.config import DUCKDB_PATH, RAW_DIR
+from datascout.config import DUCKDB_PATH, PROJECT_ROOT, RAW_DIR
 from datascout.ingest.warehouse import LabWarehouse
+from datascout.report import export_report_markdown
 from datascout.scout.datagouv import DataGouvClient
 from datascout.scout.models import DatasetCandidate, DownloadRecord
 
@@ -597,6 +600,10 @@ def analyze_cmd(
         Path | None,
         typer.Option("--json-out", help="Exporter le rapport complet d'analyse en JSON."),
     ] = None,
+    md_out: Annotated[
+        Path | None,
+        typer.Option("--md-out", help="Exporter le rapport complet d'analyse en Markdown (.md)."),
+    ] = None,
 ) -> None:
     """Croise deux tables DuckDB sur clé de pivot (Pearson, Spearman, partielles, outliers, FDR)."""
     if agg not in ("mean", "sum"):
@@ -631,6 +638,11 @@ def analyze_cmd(
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
         console.print(f"[green]Rapport exporté dans {json_out}[/green]")
+
+    if md_out is not None:
+        md_out.parent.mkdir(parents=True, exist_ok=True)
+        md_out.write_text(export_report_markdown(report), encoding="utf-8")
+        console.print(f"[green]Rapport Markdown exporté dans {md_out}[/green]")
 
 
 @app.command(name="scan")
@@ -844,6 +856,23 @@ def enrich_cmd(
         for k, v in res.sample_mappings.items():
             sample_table.add_row(k, v)
         console.print(sample_table)
+
+
+@app.command(name="ui")
+def ui_cmd(
+    port: int = typer.Option(8501, "--port", "-p", min=1024, max=65535, help="Port du serveur Streamlit."),
+) -> None:
+    """Lance le dashboard interactif Streamlit + Plotly."""
+    dashboard_path = PROJECT_ROOT / "app" / "dashboard.py"
+    if not dashboard_path.is_file():
+        console.print(f"[red]Dashboard introuvable : {dashboard_path}[/red]")
+        raise typer.Exit(code=1)
+
+    console.print(f"[cyan]Lancement du dashboard Datascout sur http://localhost:{port} ...[/cyan]")
+    subprocess.run(
+        [sys.executable, "-m", "streamlit", "run", str(dashboard_path), "--server.port", str(port)],
+        check=False,
+    )
 
 
 if __name__ == "__main__":

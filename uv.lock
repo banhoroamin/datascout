@@ -398,23 +398,15 @@ dependencies = [
     { name = "duckdb" },
     { name = "google-genai" },
     { name = "httpx" },
+    { name = "plotly" },
     { name = "polars" },
     { name = "pydantic" },
     { name = "python-dotenv" },
     { name = "rich" },
     { name = "scipy" },
     { name = "statsmodels" },
+    { name = "streamlit" },
     { name = "typer" },
-]
-
-[package.optional-dependencies]
-all = [
-    { name = "plotly" },
-    { name = "streamlit" },
-]
-app = [
-    { name = "plotly" },
-    { name = "streamlit" },
 ]
 
 [package.dev-dependencies]
@@ -425,21 +417,19 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "datascout", extras = ["app"], marker = "extra == 'all'" },
     { name = "duckdb", specifier = ">=1.1.0" },
     { name = "google-genai", specifier = ">=1.0.0" },
     { name = "httpx", specifier = ">=0.27.0" },
-    { name = "plotly", marker = "extra == 'app'", specifier = ">=5.24.0" },
+    { name = "plotly", specifier = ">=5.24.0" },
     { name = "polars", specifier = ">=1.9.0" },
     { name = "pydantic", specifier = ">=2.7.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "rich", specifier = ">=13.7.0" },
     { name = "scipy", specifier = ">=1.14.0" },
     { name = "statsmodels", specifier = ">=0.14.0" },
-    { name = "streamlit", marker = "extra == 'app'", specifier = ">=1.39.0" },
+    { name = "streamlit", specifier = ">=1.39.0" },
     { name = "typer", specifier = ">=0.12.0" },
 ]
-provides-extras = ["app", "all"]
 
 [package.metadata.requires-dev]
 dev = [

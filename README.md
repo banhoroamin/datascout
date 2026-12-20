@@ -1,6 +1,6 @@
 # Datascout
 
-Laboratoire local d'exploration et de croisement de datasets en Python.
+Laboratoire local d'exploration, de croisement statistique et de détection de *research gaps* sur des jeux de données ouverts.
 
 ## Installation (avec `uv`)
 
@@ -8,22 +8,50 @@ Laboratoire local d'exploration et de croisement de datasets en Python.
 uv sync
 ```
 
-## Utilisation (Phase 1 — Scout `data.gouv.fr`)
+## Utilisation complète (Phases 1 → 5)
 
-Rechercher des datasets sous-exploités :
-
+### Phase 1 — Découverte (`data.gouv.fr`)
 ```bash
-uv run datascout scout "entreprises économie" --limit 15
+# Rechercher des datasets sous-exploités (score /100)
+uv run datascout scout "entreprises" --limit 15
+
+# Inspecter puis télécharger un dataset + metadata.json dans data/raw/
+uv run datascout inspect <slug>
+uv run datascout fetch <slug>
+uv run datascout local
 ```
 
-Télécharger un dataset (ressource CSV/Parquet + métadonnées JSON) dans `data/raw/` :
-
+### Phase 2 — Ingestion DuckDB & Détecteur de pivots
 ```bash
-uv run datascout fetch <dataset_id_ou_slug>
+# Charger tout data/raw/ dans data/lab.duckdb, profiler et détecter les pivots
+uv run datascout ingest
+uv run datascout tables
+uv run datascout profile <table_name>
+uv run datascout pivots
 ```
 
-Ou rechercher et télécharger automatiquement les meilleurs candidats :
-
+### Phase 3 — Croisement statistique & Signaux FDR
 ```bash
-uv run datascout scout "création entreprises" --limit 10 --download 2
+# Scanner automatiquement toutes les jointures candidates de data/lab.duckdb
+uv run datascout scan
+
+# Analyser une paire précise (Pearson, Spearman, partielles, outliers, FDR) + export Markdown
+uv run datascout analyze <table_gauche> <table_droite> --md-out rapport.md
+```
+
+### Phase 4 — Research Gap (OpenAlex gratuit) & Gemini Flash
+```bash
+# Vérifier la saturation académique sur OpenAlex (100 % gratuit, sans clé API)
+uv run datascout gap "wealth tax business creation municipalities France"
+
+# Ajouter une synthèse orientée mémoire (nécessite GEMINI_API_KEY dans .env)
+uv run datascout gap "wealth tax business creation municipalities France" --ai
+
+# Enrichir sémantiquement une colonne texte dans DuckDB via Gemini Flash
+uv run datascout enrich <table> <colonne> --as secteur_mgmt --prompt "Classifie en 1 secteur management"
+```
+
+### Phase 5 — Dashboard interactif (Streamlit + Plotly)
+```bash
+uv run datascout ui
 ```
