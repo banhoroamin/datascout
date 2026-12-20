@@ -12,7 +12,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from datascout.config import RAW_DIR
+from datascout.config import DUCKDB_PATH, RAW_DIR
+from datascout.ingest.warehouse import LabWarehouse
 from datascout.scout.datagouv import DataGouvClient
 from datascout.scout.models import DatasetCandidate, DownloadRecord
 
@@ -284,6 +285,213 @@ def list_local() -> None:
             rec.downloaded_at.strftime("%Y-%m-%d"),
         )
     console.print(table)
+
+
+@app.command(name="ingest")
+def ingest_cmd(
+    target: Annotated[
+        str | None,
+        typer.Argument(help="Slug dans data/raw/ ou chemin vers un CSV/Parquet (omettre pour tout ingérer)."),
+    ] = None,
+    name: Annotated[
+        str | None,
+        typer.Option("--name", help="Nom personnalisé de la table DuckDB (si une cible est précisée)."),
+    ] = None,
+    overwrite: bool = typer.Option(True, "--overwrite/--no-overwrite", help="Remplacer la table si elle existe déjà."),
+) -> None:
+    """Charge un ou plusieurs datasets dans DuckDB (data/lab.duckdb), les profile et détecte les pivots."""
+    with LabWarehouse(DUCKDB_PATH) as wh:
+        try:
+            if target is None:
+                with console.status("[cyan]Ingestion et profiling de data/raw/ dans DuckDB...[/cyan]"):
+                    profiles = wh.ingest_raw_dir(RAW_DIR, overwrite=overwrite)
+            else:
+                path = Path(target)
+                with console.status(f"[cyan]Ingestion et profiling de {target}...[/cyan]"):
+                    if path.is_file():
+                        profiles = [wh.ingest_file(path, table_name=name, overwrite=overwrite)]
+                    else:
+                        profiles = [wh.ingest_slug(target, table_name=name, overwrite=overwrite)]
+        except (FileNotFoundError, ValueError) as exc:
+            console.print(f"[red]Erreur d'ingestion :[/red] {exc}")
+            raise typer.Exit(code=1)
+
+    if not profiles:
+        console.print("[yellow]Aucun fichier CSV/Parquet trouvé à ingérer dans data/raw/.[/yellow]")
+        raise typer.Exit(code=0)
+
+    table = Table(title=f"Ingestion DuckDB terminée ({len(profiles)} table(s))", header_style="bold cyan")
+    table.add_column("Table DuckDB", style="bold cyan")
+    table.add_column("Lignes", justify="right")
+    table.add_column("Cols", justify="right")
+    table.add_column("Pivots détectés", overflow="fold")
+
+    for prof in profiles:
+        pivots_str = (
+            ", ".join(f"[green]{c.name}[/green] ({c.pivot_type})" for c in prof.pivots)
+            if prof.pivots
+            else "[dim]aucun[/dim]"
+        )
+        table.add_row(
+            prof.table_name,
+            f"{prof.row_count:,}".replace(",", " "),
+            str(prof.column_count),
+            pivots_str,
+        )
+    console.print(table)
+    console.print(f"[dim]Base DuckDB : {DUCKDB_PATH}[/dim]")
+
+
+@app.command(name="tables")
+def list_tables_cmd() -> None:
+    """Liste les tables ingérées dans data/lab.duckdb avec leurs clés de pivot."""
+    if not DUCKDB_PATH.is_file():
+        console.print("[yellow]Aucune base data/lab.duckdb trouvée. Lancez d'abord `datascout ingest`.[/yellow]")
+        return
+
+    with LabWarehouse(DUCKDB_PATH) as wh:
+        profiles = wh.list_tables()
+
+    if not profiles:
+        console.print("[yellow]Aucune table ingérée dans data/lab.duckdb.[/yellow]")
+        return
+
+    table = Table(title=f"Tables DuckDB ({len(profiles)})", header_style="bold cyan")
+    table.add_column("Table", style="bold cyan")
+    table.add_column("Lignes", justify="right")
+    table.add_column("Cols", justify="right")
+    table.add_column("Pivots détectés", overflow="fold")
+    table.add_column("Ingéré le", width=12)
+
+    for prof in profiles:
+        pivots_str = (
+            ", ".join(f"[green]{c.name}[/green] ({c.pivot_type})" for c in prof.pivots)
+            if prof.pivots
+            else "[dim]aucun[/dim]"
+        )
+        table.add_row(
+            prof.table_name,
+            f"{prof.row_count:,}".replace(",", " "),
+            str(prof.column_count),
+            pivots_str,
+            prof.ingested_at.strftime("%Y-%m-%d"),
+        )
+    console.print(table)
+
+
+@app.command(name="profile")
+def profile_cmd(
+    table_name: str = typer.Argument(..., help="Nom de la table DuckDB à inspecter."),
+) -> None:
+    """Affiche le profil détaillé colonne par colonne d'une table DuckDB."""
+    with LabWarehouse(DUCKDB_PATH) as wh:
+        prof = wh.get_profile(table_name)
+
+    if prof is None:
+        console.print(f"[red]Table '{table_name}' introuvable dans data/lab.duckdb.[/red]")
+        raise typer.Exit(code=1)
+
+    console.print(
+        Panel(
+            f"[bold]{prof.table_name}[/bold]  ·  "
+            f"{prof.row_count:,} lignes × {prof.column_count} colonnes\n"
+            f"[dim]Source :[/dim] {prof.source_file}\n"
+            f"[dim]Pivots :[/dim] {len(prof.pivots)} détecté(s)".replace(",", " "),
+            title="Profil de table DuckDB",
+            border_style="cyan",
+        )
+    )
+
+    col_table = Table(header_style="bold")
+    col_table.add_column("Colonne", style="bold")
+    col_table.add_column("Type", style="dim", width=12)
+    col_table.add_column("Nulls %", justify="right", width=8)
+    col_table.add_column("Distincts", justify="right", width=10)
+    col_table.add_column("Pivot", width=16)
+    col_table.add_column("Exemples", overflow="fold", max_width=40)
+
+    for c in prof.columns:
+        pivot_cell = (
+            f"[bold green]{c.pivot_type}[/bold green] ({c.pivot_confidence:.0%})"
+            if c.pivot_type
+            else "[dim]—[/dim]"
+        )
+        samples = ", ".join(c.sample_values[:3])
+        col_table.add_row(
+            c.name,
+            c.dtype,
+            f"{c.null_pct:.1f}%",
+            f"{c.distinct_count:,}".replace(",", " "),
+            pivot_cell,
+            samples,
+        )
+    console.print(col_table)
+
+
+@app.command(name="pivots")
+def pivots_cmd(
+    min_confidence: float = typer.Option(0.65, "--min-confidence", min=0.0, max=1.0, help="Confiance minimale de pivot."),
+    min_overlap: int = typer.Option(1, "--min-overlap", min=0, help="Nombre minimal de clés communes entre deux tables."),
+) -> None:
+    """Affiche les clés de pivot détectées et les paires de tables joignables dans DuckDB."""
+    if not DUCKDB_PATH.is_file():
+        console.print("[yellow]Aucune base data/lab.duckdb trouvée. Lancez d'abord `datascout ingest`.[/yellow]")
+        return
+
+    with LabWarehouse(DUCKDB_PATH) as wh:
+        profiles = wh.list_tables()
+        joins = wh.find_join_candidates(min_confidence=min_confidence, min_overlap=min_overlap)
+
+    pivot_table = Table(title="Clés de pivot détectées", header_style="bold cyan")
+    pivot_table.add_column("Table", style="cyan")
+    pivot_table.add_column("Colonne", style="bold")
+    pivot_table.add_column("Type pivot", style="green")
+    pivot_table.add_column("Confiance", justify="right")
+    pivot_table.add_column("Distincts", justify="right")
+    pivot_table.add_column("Indice", style="dim", overflow="fold")
+
+    pivot_rows = 0
+    for prof in profiles:
+        for col in prof.pivots:
+            if col.pivot_confidence < min_confidence:
+                continue
+            pivot_rows += 1
+            pivot_table.add_row(
+                prof.table_name,
+                col.name,
+                str(col.pivot_type),
+                f"{col.pivot_confidence:.0%}",
+                f"{col.distinct_count:,}".replace(",", " "),
+                col.pivot_reason,
+            )
+
+    if pivot_rows == 0:
+        console.print("[yellow]Aucune clé de pivot détectée pour l'instant.[/yellow]")
+        return
+    console.print(pivot_table)
+
+    if not joins:
+        console.print(
+            "[dim]Aucune paire de tables joignables trouvée (ingérez au moins 2 tables partageant un type de pivot).[/dim]"
+        )
+        return
+
+    join_table = Table(title=f"Jointures candidates vérifiées ({len(joins)})", header_style="bold green")
+    join_table.add_column("Pivot", style="green")
+    join_table.add_column("Table gauche · colonne", style="cyan")
+    join_table.add_column("Table droite · colonne", style="cyan")
+    join_table.add_column("Clés communes", justify="right", style="bold")
+    join_table.add_column("Couverture G / D", justify="right")
+
+    for j in joins:
+        join_table.add_row(
+            str(j.pivot_type),
+            f"{j.left_table}.{j.left_column}",
+            f"{j.right_table}.{j.right_column}",
+            f"{j.overlap_count:,}".replace(",", " "),
+            f"{j.left_coverage_pct:.1f}% / {j.right_coverage_pct:.1f}%",
+        )
+    console.print(join_table)
 
 
 if __name__ == "__main__":

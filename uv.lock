@@ -3,12 +3,12 @@ revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.14' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version >= '3.14' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.14' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
@@ -395,7 +395,9 @@ name = "datascout"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "duckdb" },
     { name = "httpx" },
+    { name = "polars" },
     { name = "pydantic" },
     { name = "rich" },
     { name = "typer" },
@@ -406,10 +408,8 @@ ai = [
     { name = "google-genai" },
 ]
 all = [
-    { name = "duckdb" },
     { name = "google-genai" },
     { name = "plotly" },
-    { name = "polars" },
     { name = "scipy" },
     { name = "statsmodels" },
     { name = "streamlit" },
@@ -422,10 +422,6 @@ app = [
     { name = "plotly" },
     { name = "streamlit" },
 ]
-ingest = [
-    { name = "duckdb" },
-    { name = "polars" },
-]
 
 [package.dev-dependencies]
 dev = [
@@ -435,12 +431,12 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "datascout", extras = ["ingest", "analyze", "ai", "app"], marker = "extra == 'all'" },
-    { name = "duckdb", marker = "extra == 'ingest'", specifier = ">=1.1.0" },
+    { name = "datascout", extras = ["analyze", "ai", "app"], marker = "extra == 'all'" },
+    { name = "duckdb", specifier = ">=1.1.0" },
     { name = "google-genai", marker = "extra == 'ai'", specifier = ">=1.0.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "plotly", marker = "extra == 'app'", specifier = ">=5.24.0" },
-    { name = "polars", marker = "extra == 'ingest'", specifier = ">=1.9.0" },
+    { name = "polars", specifier = ">=1.9.0" },
     { name = "pydantic", specifier = ">=2.7.0" },
     { name = "rich", specifier = ">=13.7.0" },
     { name = "scipy", marker = "extra == 'analyze'", specifier = ">=1.14.0" },
@@ -448,7 +444,7 @@ requires-dist = [
     { name = "streamlit", marker = "extra == 'app'", specifier = ">=1.39.0" },
     { name = "typer", specifier = ">=0.12.0" },
 ]
-provides-extras = ["ingest", "analyze", "ai", "app", "all"]
+provides-extras = ["analyze", "ai", "app", "all"]
 
 [package.metadata.requires-dev]
 dev = [
