@@ -12,6 +12,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from datascout.ai.gemini import enrich_column_in_duckdb, synthesize_research_gap
+from datascout.ai.openalex import OpenAlexClient
 from datascout.analyze.engine import analyze_cross
 from datascout.analyze.models import CrossAnalysisReport
 from datascout.config import DUCKDB_PATH, RAW_DIR
@@ -701,6 +703,147 @@ def scan_cmd(
             q_str,
         )
     console.print(table)
+
+
+@app.command(name="gap")
+def gap_cmd(
+    query: str = typer.Argument(..., help="Sujet ou signal à vérifier dans la littérature académique (OpenAlex)."),
+    limit: int = typer.Option(8, "--limit", "-n", min=1, max=25, help="Nombre de publications clés affichées."),
+    ai: bool = typer.Option(False, "--ai", help="Ajouter une synthèse de pistes de mémoire via Gemini Flash."),
+    context: str = typer.Option("", "--context", help="Contexte statistique optionnel transmis à Gemini (--ai)."),
+    json_out: Annotated[
+        Path | None,
+        typer.Option("--json-out", help="Exporter le rapport OpenAlex en JSON."),
+    ] = None,
+) -> None:
+    """Interroge OpenAlex (gratuit) pour évaluer le research gap académique d'un signal."""
+    try:
+        with (
+            console.status(f"[cyan]Interrogation d'OpenAlex pour « {query} »...[/cyan]"),
+            OpenAlexClient() as oa,
+        ):
+            report = oa.assess_research_gap(query, top_k=limit)
+    except httpx.HTTPError as exc:
+        console.print(f"[red]Erreur réseau lors de l'appel à OpenAlex :[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    if ai:
+        try:
+            with console.status("[cyan]Synthèse des pistes de recherche via Gemini Flash...[/cyan]"):
+                report.ai_synthesis = synthesize_research_gap(report, context=context)
+        except (RuntimeError, ValueError) as exc:
+            console.print(f"[yellow]Synthèse IA ignorée :[/yellow] {exc}")
+
+    console.print(
+        Panel(
+            f"[bold]{report.query}[/bold]\n"
+            f"[dim]Score Research Gap :[/dim] [{_score_style(report.gap_score)}]{report.gap_score:.1f}/100[/] "
+            f"— {report.gap_label}\n"
+            f"[dim]Publications OpenAlex :[/dim] {report.total_works:,} au total  ·  "
+            f"{report.recent_works_5y:,} sur les 5 dernières années  ·  "
+            f"médiane citations (top {len(report.top_works)}) : {report.median_citations_top:.0f}".replace(",", " "),
+            title="Research Gap — OpenAlex (Phase 4)",
+            border_style="cyan",
+        )
+    )
+
+    if report.top_works:
+        table = Table(title=f"Publications les plus proches ({len(report.top_works)})", header_style="bold cyan")
+        table.add_column("Année", justify="right", width=5, no_wrap=True)
+        table.add_column("Cit.", justify="right", width=6, no_wrap=True)
+        table.add_column("Titre & Revue", min_width=32, overflow="fold")
+        table.add_column("Auteurs", style="dim", max_width=24, overflow="fold")
+
+        for w in report.top_works:
+            journal = w.journal or "Revue non renseignée"
+            title_cell = f"[bold]{w.title}[/bold]\n[dim]{journal}[/dim]"
+            if w.doi:
+                title_cell += f"\n[cyan]{w.doi}[/cyan]"
+            table.add_row(
+                str(w.publication_year or "—"),
+                str(w.cited_by_count),
+                title_cell,
+                ", ".join(w.authors[:3]) or "—",
+            )
+        console.print(table)
+    else:
+        console.print("[green]Aucune publication directement correspondante trouvée sur OpenAlex ![/green]")
+
+    if report.ai_synthesis:
+        console.print(Panel(report.ai_synthesis, title="Synthèse Gemini Flash — Piste de mémoire", border_style="green"))
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[green]Rapport exporté dans {json_out}[/green]")
+
+
+@app.command(name="enrich")
+def enrich_cmd(
+    table_name: str = typer.Argument(..., help="Table DuckDB à enrichir."),
+    source_column: str = typer.Argument(..., help="Colonne texte source."),
+    target_column: str = typer.Option(..., "--as", help="Nom de la nouvelle colonne enrichie."),
+    prompt: str = typer.Option(..., "--prompt", "-p", help="Consigne de classification / extraction pour Gemini."),
+    max_distinct: int = typer.Option(100, "--max-distinct", min=1, max=500, help="Nombre max de valeurs distinctes envoyées."),
+    batch_size: int = typer.Option(25, "--batch-size", min=5, max=100, help="Taille des lots envoyés à Gemini."),
+    model: Annotated[str | None, typer.Option("--model", help="Modèle Gemini (défaut: gemini-2.5-flash).")] = None,
+    dry_run: bool = typer.Option(False, "--dry-run", help="Prévisualiser les valeurs distinctes sans appeler l'API."),
+) -> None:
+    """Enrichit sémantiquement une colonne texte dans DuckDB via Gemini Flash (requiert GEMINI_API_KEY)."""
+    with LabWarehouse(DUCKDB_PATH) as wh:
+        if dry_run:
+            prof = wh.get_profile(table_name)
+            if prof is None:
+                console.print(f"[red]Table '{table_name}' introuvable dans data/lab.duckdb.[/red]")
+                raise typer.Exit(code=1)
+            col = next((c for c in prof.columns if c.name == source_column), None)
+            if col is None:
+                console.print(f"[red]Colonne '{source_column}' introuvable dans '{table_name}'.[/red]")
+                raise typer.Exit(code=1)
+            to_send = min(col.distinct_count, max_distinct)
+            console.print(
+                Panel(
+                    f"[bold]Dry-run :[/bold] {table_name}.{source_column} -> {target_column}\n"
+                    f"[dim]Valeurs distinctes à envoyer :[/dim] {to_send} (sur {col.distinct_count})\n"
+                    f"[dim]Consigne :[/dim] {prompt}\n"
+                    f"[dim]Exemples :[/dim] {', '.join(col.sample_values[:5])}",
+                    border_style="yellow",
+                )
+            )
+            return
+
+        try:
+            with console.status(f"[cyan]Enrichissement Gemini Flash de {table_name}.{source_column}...[/cyan]"):
+                res = enrich_column_in_duckdb(
+                    wh,
+                    table_name,
+                    source_column,
+                    target_column,
+                    prompt,
+                    model=model,
+                    max_distinct=max_distinct,
+                    batch_size=batch_size,
+                )
+        except (RuntimeError, ValueError) as exc:
+            console.print(f"[red]Erreur d'enrichissement :[/red] {exc}")
+            raise typer.Exit(code=1)
+
+    console.print(
+        Panel(
+            f"[green]Colonne enrichie ajoutée :[/green] [bold]{res.table_name}.{res.target_column}[/bold]\n"
+            f"[dim]Modèle :[/dim] {res.model}  ·  "
+            f"[dim]Valeurs distinctes traitées :[/dim] {res.distinct_values_processed}  ·  "
+            f"[dim]Lignes mises à jour :[/dim] {res.rows_updated:,}".replace(",", " "),
+            border_style="green",
+        )
+    )
+    if res.sample_mappings:
+        sample_table = Table(title="Exemples de mapping", header_style="bold")
+        sample_table.add_column(res.source_column, style="cyan")
+        sample_table.add_column(res.target_column, style="green")
+        for k, v in res.sample_mappings.items():
+            sample_table.add_row(k, v)
+        console.print(sample_table)
 
 
 if __name__ == "__main__":
