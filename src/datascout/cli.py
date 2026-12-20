@@ -12,6 +12,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from datascout.analyze.engine import analyze_cross
+from datascout.analyze.models import CrossAnalysisReport
 from datascout.config import DUCKDB_PATH, RAW_DIR
 from datascout.ingest.warehouse import LabWarehouse
 from datascout.scout.datagouv import DataGouvClient
@@ -492,6 +494,213 @@ def pivots_cmd(
             f"{j.left_coverage_pct:.1f}% / {j.right_coverage_pct:.1f}%",
         )
     console.print(join_table)
+
+
+def _render_analysis_report(report: CrossAnalysisReport, top: int, show_outliers: int) -> None:
+    sig_count = len(report.significant_signals)
+    ctrl = report.control_column or "aucune"
+    console.print(
+        Panel(
+            f"[bold]{report.left_table}[/bold] ({report.left_key})  ×  "
+            f"[bold]{report.right_table}[/bold] ({report.right_key})\n"
+            f"[dim]Pivot :[/dim] {report.pivot_type or 'manuel'}  ·  "
+            f"[dim]Entités jointes :[/dim] {report.joined_rows:,}  ·  "
+            f"[dim]Agrégation :[/dim] {report.aggregation}\n"
+            f"[dim]Paires testées :[/dim] {report.total_pairs_tested}  ·  "
+            f"[dim]Signaux FDR (q ≤ {report.fdr_alpha}) :[/dim] [bold green]{sig_count}[/bold green]  ·  "
+            f"[dim]Contrôle taille :[/dim] {ctrl}".replace(",", " "),
+            title="Analyse croisée (Phase 3)",
+            border_style="cyan",
+        )
+    )
+
+    if not report.signals:
+        console.print("[yellow]Aucune paire numérique exploitable avec assez d'observations.[/yellow]")
+        return
+
+    table = Table(title=f"Signaux détectés (top {min(top, len(report.signals))})", header_style="bold cyan")
+    table.add_column("Statut", width=8)
+    table.add_column("Gauche", style="cyan", overflow="fold")
+    table.add_column("Droite", style="cyan", overflow="fold")
+    table.add_column("n", justify="right", width=6)
+    table.add_column("Pearson r", justify="right", width=9)
+    table.add_column("Spearman ρ", justify="right", width=10)
+    table.add_column("Partielle r|Z", justify="right", width=13)
+    table.add_column("q (FDR)", justify="right", width=10)
+
+    for s in report.signals[:top]:
+        if s.spurious_size_warning:
+            status = "[yellow]TAILLE?[/yellow]"
+        elif s.significant:
+            status = "[bold green]SIGNAL[/bold green]"
+        else:
+            status = "[dim]—[/dim]"
+
+        part_str = f"{s.partial_r:+.3f}" if s.partial_r is not None else "—"
+        q_str = f"{s.q_value:.2e}" if s.q_value < 0.001 else f"{s.q_value:.4f}"
+        table.add_row(
+            status,
+            s.left_column,
+            s.right_column,
+            str(s.n_obs),
+            f"{s.pearson_r:+.3f}",
+            f"{s.spearman_rho:+.3f}",
+            part_str,
+            q_str,
+        )
+    console.print(table)
+    console.print(
+        "[dim]TAILLE? = corrélation brute forte qui s'effondre après contrôle de la variable de taille.[/dim]"
+    )
+
+    if show_outliers > 0 and report.top_outliers:
+        for pair_label, records in report.top_outliers.items():
+            out_table = Table(
+                title=f"Outliers résiduels — {pair_label}",
+                header_style="bold magenta",
+            )
+            out_table.add_column("Entité pivot", style="bold")
+            out_table.add_column("Valeur G", justify="right")
+            out_table.add_column("Valeur D", justify="right")
+            out_table.add_column("Attendu D", justify="right", style="dim")
+            out_table.add_column("Z robuste", justify="right", style="bold magenta")
+            for rec in records[:show_outliers]:
+                out_table.add_row(
+                    rec.pivot_value,
+                    f"{rec.left_value:.3g}",
+                    f"{rec.right_value:.3g}",
+                    f"{rec.expected_right:.3g}",
+                    f"{rec.robust_z:+.2f}",
+                )
+            console.print(out_table)
+
+
+@app.command(name="analyze")
+def analyze_cmd(
+    left_table: str = typer.Argument(..., help="Nom de la première table DuckDB."),
+    right_table: str = typer.Argument(..., help="Nom de la seconde table DuckDB."),
+    left_key: Annotated[str | None, typer.Option("--left-key", help="Colonne pivot gauche (auto si omis).")] = None,
+    right_key: Annotated[str | None, typer.Option("--right-key", help="Colonne pivot droite (auto si omis).")] = None,
+    agg: str = typer.Option("mean", "--agg", help="Agrégation par clé pivot : mean ou sum."),
+    control: Annotated[
+        str | None,
+        typer.Option("--control", help="Colonne de contrôle pour la corrélation partielle (auto si omis)."),
+    ] = None,
+    alpha: float = typer.Option(0.05, "--alpha", min=0.001, max=0.5, help="Seuil FDR Benjamini-Hochberg."),
+    min_obs: int = typer.Option(10, "--min-obs", min=5, help="Nombre minimal d'entités jointes par paire."),
+    min_r: float = typer.Option(0.25, "--min-r", min=0.0, max=1.0, help="Force minimale |r| ou |ρ|."),
+    top: int = typer.Option(15, "--top", "-n", min=1, max=100, help="Nombre de paires affichées."),
+    outliers: int = typer.Option(5, "--outliers", min=0, max=20, help="Outliers affichés par signal fort."),
+    json_out: Annotated[
+        Path | None,
+        typer.Option("--json-out", help="Exporter le rapport complet d'analyse en JSON."),
+    ] = None,
+) -> None:
+    """Croise deux tables DuckDB sur clé de pivot (Pearson, Spearman, partielles, outliers, FDR)."""
+    if agg not in ("mean", "sum"):
+        console.print("[red]L'option --agg doit être 'mean' ou 'sum'.[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        with (
+            console.status(f"[cyan]Analyse croisée {left_table} × {right_table}...[/cyan]"),
+            LabWarehouse(DUCKDB_PATH) as wh,
+        ):
+            report = analyze_cross(
+                wh,
+                left_table,
+                right_table,
+                left_key=left_key,
+                right_key=right_key,
+                agg="sum" if agg == "sum" else "mean",
+                control_column=control,
+                fdr_alpha=alpha,
+                min_obs=min_obs,
+                min_abs_r=min_r,
+                max_outliers_per_signal=max(1, outliers),
+            )
+    except ValueError as exc:
+        console.print(f"[red]Erreur d'analyse :[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    _render_analysis_report(report, top=top, show_outliers=outliers)
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[green]Rapport exporté dans {json_out}[/green]")
+
+
+@app.command(name="scan")
+def scan_cmd(
+    alpha: float = typer.Option(0.05, "--alpha", min=0.001, max=0.5, help="Seuil FDR Benjamini-Hochberg."),
+    min_obs: int = typer.Option(10, "--min-obs", min=5, help="Nombre minimal de clés communes."),
+    min_r: float = typer.Option(0.30, "--min-r", min=0.0, max=1.0, help="Force minimale |r| ou |ρ|."),
+    top: int = typer.Option(20, "--top", "-n", min=1, max=100, help="Nombre maximal de signaux affichés."),
+) -> None:
+    """Scanne automatiquement toutes les paires de tables joignables dans DuckDB."""
+    if not DUCKDB_PATH.is_file():
+        console.print("[yellow]Aucune base data/lab.duckdb trouvée. Lancez d'abord `datascout ingest`.[/yellow]")
+        return
+
+    with LabWarehouse(DUCKDB_PATH) as wh:
+        joins = wh.find_join_candidates(min_overlap=min_obs)
+        if not joins:
+            console.print(f"[yellow]Aucune paire de tables joignables avec >= {min_obs} clés communes.[/yellow]")
+            return
+
+        all_signals = []
+        seen_table_pairs: set[tuple[str, str, str]] = set()
+        with console.status(f"[cyan]Scan statistique sur {len(joins)} jointure(s) candidate(s)...[/cyan]"):
+            for j in joins:
+                pair_id = (j.left_table, j.right_table, str(j.pivot_type))
+                if pair_id in seen_table_pairs:
+                    continue
+                seen_table_pairs.add(pair_id)
+                report = analyze_cross(
+                    wh,
+                    j.left_table,
+                    j.right_table,
+                    left_key=j.left_column,
+                    right_key=j.right_column,
+                    pivot_type=j.pivot_type,
+                    fdr_alpha=alpha,
+                    min_obs=min_obs,
+                    min_abs_r=min_r,
+                )
+                all_signals.extend(report.significant_signals)
+
+    if not all_signals:
+        console.print("[yellow]Aucun signal statistiquement significatif trouvé après filtrage FDR.[/yellow]")
+        return
+
+    all_signals.sort(key=lambda s: (1 if s.spurious_size_warning else 0, s.q_value, -abs(s.spearman_rho)))
+
+    table = Table(title=f"Scan global Datascout — {len(all_signals)} signal(aux) FDR", header_style="bold green")
+    table.add_column("Statut", width=8)
+    table.add_column("Pivot", style="green", width=11)
+    table.add_column("Variable gauche", style="cyan", overflow="fold")
+    table.add_column("Variable droite", style="cyan", overflow="fold")
+    table.add_column("n", justify="right", width=6)
+    table.add_column("Spearman ρ", justify="right", width=10)
+    table.add_column("Partielle r|Z", justify="right", width=13)
+    table.add_column("q (FDR)", justify="right", width=10)
+
+    for s in all_signals[:top]:
+        status = "[yellow]TAILLE?[/yellow]" if s.spurious_size_warning else "[bold green]SIGNAL[/bold green]"
+        part_str = f"{s.partial_r:+.3f}" if s.partial_r is not None else "—"
+        q_str = f"{s.q_value:.2e}" if s.q_value < 0.001 else f"{s.q_value:.4f}"
+        table.add_row(
+            status,
+            s.pivot_key,
+            f"{s.left_table}.{s.left_column}",
+            f"{s.right_table}.{s.right_column}",
+            str(s.n_obs),
+            f"{s.spearman_rho:+.3f}",
+            part_str,
+            q_str,
+        )
+    console.print(table)
 
 
 if __name__ == "__main__":

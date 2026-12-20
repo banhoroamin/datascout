@@ -400,6 +400,8 @@ dependencies = [
     { name = "polars" },
     { name = "pydantic" },
     { name = "rich" },
+    { name = "scipy" },
+    { name = "statsmodels" },
     { name = "typer" },
 ]
 
@@ -410,13 +412,7 @@ ai = [
 all = [
     { name = "google-genai" },
     { name = "plotly" },
-    { name = "scipy" },
-    { name = "statsmodels" },
     { name = "streamlit" },
-]
-analyze = [
-    { name = "scipy" },
-    { name = "statsmodels" },
 ]
 app = [
     { name = "plotly" },
@@ -431,7 +427,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "datascout", extras = ["analyze", "ai", "app"], marker = "extra == 'all'" },
+    { name = "datascout", extras = ["ai", "app"], marker = "extra == 'all'" },
     { name = "duckdb", specifier = ">=1.1.0" },
     { name = "google-genai", marker = "extra == 'ai'", specifier = ">=1.0.0" },
     { name = "httpx", specifier = ">=0.27.0" },
@@ -439,12 +435,12 @@ requires-dist = [
     { name = "polars", specifier = ">=1.9.0" },
     { name = "pydantic", specifier = ">=2.7.0" },
     { name = "rich", specifier = ">=13.7.0" },
-    { name = "scipy", marker = "extra == 'analyze'", specifier = ">=1.14.0" },
-    { name = "statsmodels", marker = "extra == 'analyze'", specifier = ">=0.14.0" },
+    { name = "scipy", specifier = ">=1.14.0" },
+    { name = "statsmodels", specifier = ">=0.14.0" },
     { name = "streamlit", marker = "extra == 'app'", specifier = ">=1.39.0" },
     { name = "typer", specifier = ">=0.12.0" },
 ]
-provides-extras = ["analyze", "ai", "app", "all"]
+provides-extras = ["ai", "app", "all"]
 
 [package.metadata.requires-dev]
 dev = [
