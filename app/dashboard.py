@@ -15,7 +15,7 @@ from datascout.analyze.engine import analyze_cross, build_joined_frame
 from datascout.config import DUCKDB_PATH, RAW_DIR
 from datascout.ingest.warehouse import LabWarehouse
 from datascout.report import export_report_markdown
-from datascout.scout.datagouv import DataGouvClient
+from datascout.scout.registry import VALID_SOURCES, download_dataset_any, search_multi_sources
 
 st.set_page_config(
     page_title="Datascout — Labo d'exploration de datasets",
@@ -24,11 +24,14 @@ st.set_page_config(
 )
 
 st.title("🔎 Datascout — Laboratoire d'exploration & croisement de datasets")
-st.caption("Découverte data.gouv.fr · Entrepôt DuckDB & Pivots · Signaux FDR & Outliers · Research Gap OpenAlex & Gemini")
+st.caption(
+    "Découverte multi-sources (data.gouv.fr, World Bank, Eurostat, Hugging Face) · "
+    "Entrepôt DuckDB & Pivots · Signaux FDR & Outliers · Research Gap OpenAlex & Gemini"
+)
 
 tab_scout, tab_lab, tab_analyze, tab_gap = st.tabs(
     [
-        "1. Scout (data.gouv.fr)",
+        "1. Scout Multi-Sources",
         "2. Entrepôt DuckDB & Pivots",
         "3. Croisement & Signaux",
         "4. Research Gap (OpenAlex / IA)",
@@ -37,30 +40,40 @@ tab_scout, tab_lab, tab_analyze, tab_gap = st.tabs(
 
 
 # ---------------------------------------------------------------------------
-# TAB 1 : SCOUT DATA.GOUV.FR
+# TAB 1 : SCOUT MULTI-SOURCES
 # ---------------------------------------------------------------------------
 with tab_scout:
-    st.subheader("Dénicher des datasets sous-exploités sur data.gouv.fr")
-    c1, c2, c3, c4 = st.columns([3, 1, 1, 1])
-    query = c1.text_input("Mots-clés", value="entreprises", placeholder="ex: entreprises, salaires, revenu...")
-    limit = c2.slider("Résultats", min_value=5, max_value=30, value=12)
-    max_reuses = c3.number_input("Max réutilisations", min_value=0, max_value=100, value=5)
-    min_score = c4.slider("Score min", min_value=0, max_value=90, value=50)
+    st.subheader("Dénicher des datasets sous-exploités (data.gouv.fr · World Bank · Eurostat · Hugging Face)")
+    c1, c2 = st.columns([2, 2])
+    query = c1.text_input("Mots-clés (FR ou EN)", value="innovation", placeholder="ex: innovation, inflation, entreprises...")
+    selected_sources = c2.multiselect(
+        "Sources ouvertes",
+        options=list(VALID_SOURCES),
+        default=list(VALID_SOURCES),
+    )
+    c3, c4, c5 = st.columns(3)
+    limit = c3.slider("Résultats max", min_value=5, max_value=40, value=15)
+    max_reuses = c4.number_input("Max réutilisations / likes", min_value=0, max_value=200, value=10)
+    min_score = c5.slider("Score min", min_value=0, max_value=90, value=50)
 
-    if st.button("Rechercher sur data.gouv.fr", type="primary"):
-        with st.spinner(f"Interrogation de data.gouv.fr pour « {query} »..."):
-            try:
-                with DataGouvClient() as client:
-                    found = client.search(
+    if st.button("Rechercher sur les sources sélectionnées", type="primary"):
+        if not selected_sources:
+            st.warning("Sélectionnez au moins une source.")
+        else:
+            with st.spinner(f"Interrogation de {', '.join(selected_sources)} pour « {query} »..."):
+                try:
+                    found, warnings = search_multi_sources(
                         query,
-                        page_size=40,
-                        pages=1,
+                        sources=selected_sources,
+                        limit=limit,
                         max_reuses=int(max_reuses),
                         min_score=float(min_score),
-                    )[:limit]
-                st.session_state["scout_results"] = found
-            except httpx.HTTPError as exc:
-                st.error(f"Erreur réseau : {exc}")
+                    )
+                    for warn in warnings:
+                        st.warning(f"Source partiellement indisponible : {warn}")
+                    st.session_state["scout_results"] = found
+                except httpx.HTTPError as exc:
+                    st.error(f"Erreur réseau : {exc}")
 
     candidates = st.session_state.get("scout_results", [])
     if candidates:
@@ -70,6 +83,7 @@ with tab_scout:
             res = ds.best_resource
             rows.append(
                 {
+                    "Source": ds.source,
                     "Score": sc.total if sc else 0.0,
                     "Format (/25)": sc.format_quality if sc else 0.0,
                     "Richesse (/25)": sc.richness if sc else 0.0,
@@ -88,25 +102,28 @@ with tab_scout:
 
         # Graphique Plotly empilé des 4 composantes du score
         fig_score = px.bar(
-            df_scout.head(10),
+            df_scout.head(12),
             x=["Format (/25)", "Richesse (/25)", "Fraîcheur (/20)", "Sous-expl. (/30)"],
             y="Slug",
             orientation="h",
-            title="Décomposition du score de sous-exploitation (top 10)",
+            title="Décomposition du score de sous-exploitation (top 12)",
             labels={"value": "Points", "variable": "Critère"},
         )
-        fig_score.update_layout(yaxis={"categoryorder": "total ascending"}, height=380)
+        fig_score.update_layout(yaxis={"categoryorder": "total ascending"}, height=400)
         st.plotly_chart(fig_score, use_container_width=True)
 
         st.markdown("#### Télécharger & ingérer directement dans DuckDB")
         col_dl1, col_dl2 = st.columns([3, 1])
-        chosen_slug = col_dl1.selectbox("Choisir un dataset", options=[d.slug for d in candidates])
+        chosen_slug = col_dl1.selectbox(
+            "Choisir un dataset",
+            options=[d.slug for d in candidates],
+            format_func=lambda s: f"[{next(d.source for d in candidates if d.slug == s)}] {s}",
+        )
         if col_dl2.button("Télécharger + Ingérer", use_container_width=True):
             chosen_ds = next(d for d in candidates if d.slug == chosen_slug)
-            with st.spinner(f"Téléchargement et ingestion de {chosen_slug}..."):
+            with st.spinner(f"Téléchargement et ingestion de {chosen_slug} ({chosen_ds.source})..."):
                 try:
-                    with DataGouvClient() as client:
-                        rec = client.download_dataset(chosen_ds, max_size_mb=150.0)
+                    rec = download_dataset_any(chosen_ds, max_size_mb=150.0)
                     with LabWarehouse(DUCKDB_PATH) as wh:
                         prof = wh.ingest_slug(chosen_slug, overwrite=True)
                     st.success(

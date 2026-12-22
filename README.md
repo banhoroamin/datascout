@@ -10,14 +10,18 @@ uv sync
 
 ## Utilisation complète (Phases 1 → 5)
 
-### Phase 1 — Découverte (`data.gouv.fr`)
+### Phase 1 — Découverte multi-sources (`data.gouv.fr`, `World Bank`, `Eurostat`, `Hugging Face`)
 ```bash
-# Rechercher des datasets sous-exploités (score /100)
-uv run datascout scout "entreprises" --limit 15
+# Rechercher sur toutes les sources simultanément (score /100)
+uv run datascout scout "innovation" --limit 15
 
-# Inspecter puis télécharger un dataset + metadata.json dans data/raw/
-uv run datascout inspect <slug>
-uv run datascout fetch <slug>
+# Cibler une ou plusieurs sources (datagouv/dg, worldbank/wb, eurostat/eu, huggingface/hf)
+uv run datascout scout "recherche developpement" --source wb,eu
+uv run datascout scout "finance" --source hf --max-reuses 10
+
+# Inspecter puis télécharger (la source est auto-détectée depuis wb-*, eu-*, hf-* ou slug data.gouv)
+uv run datascout inspect <slug_ou_id>
+uv run datascout fetch <slug_ou_id>
 uv run datascout local
 ```
 

@@ -17,6 +17,7 @@ build/
 !.env.example
 
 # Data & local DuckDB warehouse
+data/.cache/
 data/raw/*
 !data/raw/.gitkeep
 data/*.duckdb

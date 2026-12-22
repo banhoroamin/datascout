@@ -11,6 +11,7 @@ from typing import Annotated
 import httpx
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -21,8 +22,13 @@ from datascout.analyze.models import CrossAnalysisReport
 from datascout.config import DUCKDB_PATH, PROJECT_ROOT, RAW_DIR
 from datascout.ingest.warehouse import LabWarehouse
 from datascout.report import export_report_markdown
-from datascout.scout.datagouv import DataGouvClient
 from datascout.scout.models import DatasetCandidate, DownloadRecord
+from datascout.scout.registry import (
+    download_dataset_any,
+    get_dataset_any,
+    parse_sources_arg,
+    search_multi_sources,
+)
 
 app = typer.Typer(
     name="datascout",
@@ -51,59 +57,54 @@ def _score_style(score: float) -> str:
     return "dim"
 
 
-def _render_candidates_table(candidates: list[DatasetCandidate], query: str) -> None:
+def _render_candidates_table(candidates: list[DatasetCandidate], query: str, sources_label: str) -> None:
     table = Table(
-        title=f"Datascout — Résultats data.gouv.fr pour « {query} » ({len(candidates)} affichés)",
+        title=f"Datascout ({escape(sources_label)}) — « {escape(query)} » ({len(candidates)})",
         show_lines=False,
         header_style="bold cyan",
     )
-    table.add_column("#", justify="right", style="dim", width=3)
-    table.add_column("Score", justify="right", width=6)
-    table.add_column("Détail F/R/Fr/U", justify="center", style="dim", width=15)
-    table.add_column("Dataset & Producteur", overflow="fold", min_width=32)
-    table.add_column("Format / Taille", justify="right", width=16)
-    table.add_column("Vues / Réut.", justify="right", width=13)
-    table.add_column("Slug (pour fetch)", overflow="fold", style="cyan", max_width=32)
+    table.add_column("#", justify="right", style="dim", width=2, no_wrap=True)
+    table.add_column("Source", style="magenta", width=10, no_wrap=True)
+    table.add_column("Score", justify="right", width=5, no_wrap=True)
+    table.add_column("Dataset & Producteur", overflow="fold", min_width=22)
+    table.add_column("Format", justify="right", width=12, overflow="fold")
+    table.add_column("Slug (pour fetch)", overflow="fold", style="cyan", min_width=18)
 
     for idx, ds in enumerate(candidates, start=1):
         sc = ds.score
         total = sc.total if sc else 0.0
-        breakdown = (
-            f"{sc.format_quality:.0f}/{sc.richness:.0f}/{sc.freshness:.0f}/{sc.underexploitation:.0f}"
-            if sc
-            else "—"
-        )
-        org = ds.organization or "Producteur non renseigné"
-        title_block = f"[bold]{ds.title}[/bold]\n[dim]{org}[/dim]"
+        org = escape(ds.organization or "—")
+        title_block = f"[bold]{escape(ds.title)}[/bold]\n[dim]{org}[/dim]"
         res = ds.best_resource
         fmt_size = (
-            f"{res.normalized_format.upper()} · {_format_bytes(res.filesize)}"
+            f"{res.normalized_format.upper()}\n[dim]{_format_bytes(res.filesize)}[/dim]"
             if res
             else "—"
         )
-        usage = f"{ds.views:,} / {ds.reuses}".replace(",", " ")
 
         table.add_row(
             str(idx),
+            ds.source,
             f"[{_score_style(total)}]{total:.1f}[/]",
-            breakdown,
             title_block,
             fmt_size,
-            usage,
-            ds.slug,
+            escape(ds.slug),
         )
 
     console.print(table)
-    console.print(
-        "[dim]Légende Détail : F=Format (/25), R=Richesse (/25), Fr=Fraîcheur (/20), U=Sous-exploitation (/30)[/dim]"
-    )
 
 
 @app.command()
 def scout(
-    query: str = typer.Argument(..., help="Mots-clés de recherche (ex: 'entreprises économie')."),
+    query: str = typer.Argument(..., help="Mots-clés de recherche (ex: 'inflation', 'innovation', 'entreprises')."),
+    source: str = typer.Option(
+        "all",
+        "--source",
+        "-s",
+        help="Source(s) : all, datagouv (dg), worldbank (wb), eurostat (eu), huggingface (hf) ou liste séparée par virgules.",
+    ),
     limit: int = typer.Option(15, "--limit", "-n", min=1, max=100, help="Nombre maximum de résultats affichés."),
-    pages: int = typer.Option(1, "--pages", min=1, max=5, help="Nombre de pages API (40 résultats/page) à évaluer."),
+    pages: int = typer.Option(1, "--pages", min=1, max=5, help="Nombre de pages API (data.gouv.fr) à évaluer."),
     formats: str = typer.Option(
         "csv,parquet",
         "--formats",
@@ -112,8 +113,8 @@ def scout(
     ),
     max_reuses: int | None = typer.Option(None, "--max-reuses", help="Filtrer les datasets ayant au plus N réutilisations."),
     min_score: float = typer.Option(0.0, "--min-score", help="Score minimum sur 100."),
-    tag: str | None = typer.Option(None, "--tag", help="Filtrer par tag data.gouv.fr."),
-    organization: str | None = typer.Option(None, "--org", help="Filtrer par ID ou slug d'organisation."),
+    tag: str | None = typer.Option(None, "--tag", help="Filtrer par tag (data.gouv.fr)."),
+    organization: str | None = typer.Option(None, "--org", help="Filtrer par ID ou slug d'organisation (data.gouv.fr)."),
     download: int = typer.Option(0, "--download", "-d", min=0, max=20, help="Télécharger automatiquement les N meilleurs datasets."),
     max_size_mb: float = typer.Option(100.0, "--max-size-mb", help="Taille maximale par fichier téléchargé (Mo)."),
     json_out: Annotated[
@@ -121,36 +122,43 @@ def scout(
         typer.Option("--json-out", help="Exporter la liste des résultats en JSON."),
     ] = None,
 ) -> None:
-    """Recherche des datasets sous-exploités sur data.gouv.fr."""
+    """Recherche des datasets sous-exploités sur data.gouv.fr, World Bank, Eurostat et Hugging Face."""
     allowed_formats = {f.strip().lower() for f in formats.split(",") if f.strip()}
-
     try:
-        with (
-            console.status(f"[cyan]Interrogation de data.gouv.fr pour « {query} »...[/cyan]"),
-            DataGouvClient() as client,
-        ):
-                candidates = client.search(
-                    query,
-                    page_size=40,
-                    pages=pages,
-                    formats=allowed_formats,
-                    organization=organization,
-                    tag=tag,
-                    max_reuses=max_reuses,
-                    min_score=min_score,
-                )
-    except httpx.HTTPError as exc:
-        console.print(f"[red]Erreur réseau lors de l'appel à data.gouv.fr :[/red] {exc}")
+        sources_list = parse_sources_arg(source)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
+
+    sources_label = ", ".join(sources_list)
+    try:
+        with console.status(f"[cyan]Interrogation de [{sources_label}] pour « {query} »...[/cyan]"):
+            candidates, warnings = search_multi_sources(
+                query,
+                sources=sources_list,
+                limit=limit,
+                pages=pages,
+                formats=allowed_formats,
+                organization=organization,
+                tag=tag,
+                max_reuses=max_reuses,
+                min_score=min_score,
+            )
+    except httpx.HTTPError as exc:
+        console.print(f"[red]Erreur réseau lors de la recherche ({sources_label}) :[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    for warn in warnings:
+        console.print(f"[yellow]Avertissement source :[/yellow] {warn}")
 
     if not candidates:
         console.print(
-            f"[yellow]Aucun dataset correspondant trouvé pour « {query} » (formats: {', '.join(sorted(allowed_formats))}).[/yellow]"
+            f"[yellow]Aucun dataset correspondant trouvé pour « {query} » sur [{sources_label}].[/yellow]"
         )
         raise typer.Exit(code=0)
 
     top = candidates[:limit]
-    _render_candidates_table(top, query)
+    _render_candidates_table(top, query, sources_label)
 
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -161,31 +169,28 @@ def scout(
     if download > 0:
         to_download = top[:download]
         console.print(f"\n[bold cyan]Téléchargement des {len(to_download)} meilleur(s) dataset(s)...[/bold cyan]")
-        with DataGouvClient() as client:
-            for ds in to_download:
-                try:
-                    with console.status(f"Téléchargement de [bold]{ds.slug}[/bold]..."):
-                        record = client.download_dataset(ds, max_size_mb=max_size_mb)
-                    console.print(
-                        f"  [green]OK[/green] {ds.slug} -> [bold]{record.local_file}[/bold] "
-                        f"({_format_bytes(record.file_size_bytes)})"
-                    )
-                except (httpx.HTTPError, ValueError) as exc:
-                    console.print(f"  [red]ÉCHEC[/red] {ds.slug} : {exc}")
+        for ds in to_download:
+            try:
+                with console.status(f"Téléchargement de [bold]{ds.slug}[/bold] ({ds.source})..."):
+                    record = download_dataset_any(ds, max_size_mb=max_size_mb)
+                console.print(
+                    f"  [green]OK[/green] [{ds.source}] {ds.slug} -> [bold]{record.local_file}[/bold] "
+                    f"({_format_bytes(record.file_size_bytes)})"
+                )
+            except (httpx.HTTPError, ValueError) as exc:
+                console.print(f"  [red]ÉCHEC[/red] {ds.slug} : {exc}")
 
 
 @app.command()
 def inspect(
-    dataset_id: str = typer.Argument(..., help="ID ou slug du dataset sur data.gouv.fr."),
+    dataset_id: str = typer.Argument(..., help="Slug ou ID du dataset (ex: wb-fp-cpi-totl-zg, eu-nama_10_gdp, hf-..., slug data.gouv)."),
+    source: str | None = typer.Option(None, "--source", "-s", help="Forcer la source (auto-détectée par défaut)."),
 ) -> None:
-    """Affiche le détail complet, le score et les ressources d'un dataset data.gouv.fr."""
+    """Affiche le détail complet, le score et les ressources d'un dataset (toutes sources)."""
     try:
-        with (
-            console.status(f"[cyan]Récupération de {dataset_id}...[/cyan]"),
-            DataGouvClient() as client,
-        ):
-                ds = client.get_dataset(dataset_id)
-    except httpx.HTTPError as exc:
+        with console.status(f"[cyan]Récupération de {dataset_id}...[/cyan]"):
+            ds = get_dataset_any(dataset_id, source=source)
+    except (httpx.HTTPError, ValueError) as exc:
         console.print(f"[red]Impossible de récupérer '{dataset_id}' :[/red] {exc}")
         raise typer.Exit(code=1)
 
@@ -202,19 +207,20 @@ def inspect(
         desc = desc[:500].rstrip() + "…"
 
     panel_body = (
-        f"[bold]{ds.title}[/bold]\n"
-        f"[dim]Organisation :[/dim] {ds.organization or '—'}\n"
-        f"[dim]Slug :[/dim] {ds.slug}\n"
-        f"[dim]Page :[/dim] {ds.page_url}\n"
+        f"[bold]{escape(ds.title)}[/bold]\n"
+        f"[dim]Source :[/dim] [magenta]{escape(ds.source)}[/magenta]  ·  "
+        f"[dim]Organisation :[/dim] {escape(ds.organization or '—')}\n"
+        f"[dim]Slug :[/dim] {escape(ds.slug)}  ·  [dim]ID :[/dim] {escape(ds.id)}\n"
+        f"[dim]Page :[/dim] {escape(ds.page_url)}\n"
         f"[dim]Score :[/dim] {score_line}\n"
         f"[dim]Vues / Réutilisations :[/dim] {ds.views} / {ds.reuses}\n"
-        f"[dim]Tags :[/dim] {', '.join(ds.tags) if ds.tags else '—'}\n\n"
-        f"{desc}"
+        f"[dim]Tags :[/dim] {escape(', '.join(ds.tags)) if ds.tags else '—'}\n\n"
+        f"{escape(desc)}"
     )
     console.print(Panel(panel_body, title="Inspection Dataset", border_style="cyan"))
 
     res_table = Table(title=f"Ressources ({len(ds.resources)})", header_style="bold")
-    res_table.add_column("ID", style="dim", max_width=14)
+    res_table.add_column("ID", style="dim", max_width=16)
     res_table.add_column("Format", width=9)
     res_table.add_column("Taille", justify="right", width=11)
     res_table.add_column("Modifié le", width=12)
@@ -225,7 +231,7 @@ def inspect(
         mark = " ★" if r.id == best_id else ""
         mod = r.last_modified.strftime("%Y-%m-%d") if r.last_modified else "—"
         res_table.add_row(
-            r.id[:12],
+            r.id[:16],
             (r.normalized_format or r.format or "—").upper(),
             _format_bytes(r.filesize),
             mod,
@@ -236,24 +242,24 @@ def inspect(
 
 @app.command()
 def fetch(
-    dataset_id: str = typer.Argument(..., help="ID ou slug du dataset sur data.gouv.fr."),
+    dataset_id: str = typer.Argument(..., help="Slug ou ID du dataset (ex: wb-..., eu-..., hf-..., ou slug data.gouv)."),
+    source: str | None = typer.Option(None, "--source", "-s", help="Forcer la source (auto-détectée par défaut)."),
     resource_id: str | None = typer.Option(None, "--resource-id", "-r", help="ID exact d'une ressource spécifique."),
     max_size_mb: float = typer.Option(250.0, "--max-size-mb", help="Taille maximale autorisée (Mo)."),
 ) -> None:
-    """Télécharge la meilleure ressource (CSV/Parquet) et ses métadonnées dans data/raw/."""
+    """Télécharge un dataset (data.gouv.fr, World Bank, Eurostat ou Hugging Face) dans data/raw/."""
     try:
-        with DataGouvClient() as client:
-            with console.status(f"[cyan]Récupération des métadonnées de {dataset_id}...[/cyan]"):
-                ds = client.get_dataset(dataset_id)
-            with console.status(f"[cyan]Téléchargement de {ds.slug}...[/cyan]"):
-                record = client.download_dataset(ds, resource_id=resource_id, max_size_mb=max_size_mb)
+        with console.status(f"[cyan]Récupération des métadonnées de {dataset_id}...[/cyan]"):
+            ds = get_dataset_any(dataset_id, source=source)
+        with console.status(f"[cyan]Téléchargement de {ds.slug} ({ds.source})...[/cyan]"):
+            record = download_dataset_any(ds, resource_id=resource_id, max_size_mb=max_size_mb)
     except (httpx.HTTPError, ValueError) as exc:
         console.print(f"[red]Échec du téléchargement :[/red] {exc}")
         raise typer.Exit(code=1)
 
     console.print(
         Panel(
-            f"[green]Téléchargement terminé ![/green]\n"
+            f"[green]Téléchargement terminé ![/green] ([magenta]{record.source}[/magenta])\n"
             f"[dim]Fichier :[/dim] [bold]{record.local_file}[/bold] ({_format_bytes(record.file_size_bytes)})\n"
             f"[dim]Métadonnées :[/dim] data/raw/{ds.slug}/metadata.json\n"
             f"[dim]Score :[/dim] {ds.score.total if ds.score else 0:.1f}/100",
@@ -271,6 +277,7 @@ def list_local() -> None:
         return
 
     table = Table(title=f"Datasets locaux ({len(meta_files)})", header_style="bold cyan")
+    table.add_column("Source", style="magenta", width=11, no_wrap=True)
     table.add_column("Slug", style="cyan")
     table.add_column("Score", justify="right", width=6)
     table.add_column("Fichier", overflow="fold")
@@ -285,6 +292,7 @@ def list_local() -> None:
             continue
         sc = rec.dataset.score.total if rec.dataset.score else 0.0
         table.add_row(
+            rec.source,
             rec.dataset.slug,
             f"[{_score_style(sc)}]{sc:.1f}[/]",
             rec.local_file,
